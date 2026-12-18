@@ -3,24 +3,51 @@ name: Release binaries
 on:
   push:
     tags:
-      - '*'
+      - '*-radio-power-test*'
 
 permissions:
   contents: write
 
 jobs:
   radio:
-    name: Radio firmware ${{ matrix.chip }}
+    name: Radio firmware ${{ matrix.variant }}
     runs-on: ubuntu-26.04
     strategy:
       matrix:
         include:
           - chip: C6
             target: esp32c6
+            variant: C6
+            suffix: C6
+          - chip: C6
+            target: esp32c6
+            variant: C6_Uart0
+            suffix: C6uart0
           - chip: H2
             target: esp32h2
+            variant: H2
+            suffix: H2
+          - chip: H2
+            target: esp32h2
+            variant: H2_TBR
+            suffix: H2tbr
     steps:
       - uses: actions/checkout@v7
+
+      - name: Select the radio board profile
+        working-directory: ARM_Tag_FW/OpenEPaperLink_esp32_${{ matrix.chip }}_AP
+        run: |
+          touch release-profile.defaults
+          case "${{ matrix.variant }}" in
+            C6_Uart0)
+              printf '%s\n' 'CONFIG_OEPL_HARDWARE_PROFILE_4inch=y' > release-profile.defaults
+              ;;
+            H2_TBR)
+              printf '%s\n' 'CONFIG_OEPL_HARDWARE_PROFILE_THREAD_BR=y' \
+                '# CONFIG_OEPL_SUBGIG_SUPPORT is not set' 'CONFIG_ESPTOOLPY_FLASHSIZE_2MB=y' \
+                'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_2MB.csv"' > release-profile.defaults
+              ;;
+          esac
 
       - name: Build
         uses: espressif/esp-idf-ci-action@v1
@@ -28,35 +55,26 @@ jobs:
           esp_idf_version: v5.5.5
           target: ${{ matrix.target }}
           path: ARM_Tag_FW/OpenEPaperLink_esp32_${{ matrix.chip }}_AP/
+          command: idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;release-profile.defaults" build
 
       - name: Collect binaries
         run: |
           chip=${{ matrix.chip }}
+          variant=${{ matrix.variant }}
+          suffix=${{ matrix.suffix }}
           build=ARM_Tag_FW/OpenEPaperLink_esp32_${chip}_AP/build
           mkdir out
-          cp $build/OpenEPaperLink_esp32_${chip}.bin out/
-          cp $build/bootloader/bootloader.bin out/bootloader_${chip}.bin
-          cp $build/partition_table/partition-table.bin out/partition-table_${chip}.bin
-          cp binaries/ESP32-${chip}/firmware_${chip}.json out/
-          # A board with its co-processor on the shared UART0 (the 4inch AP) asks for
-          # firmware_C6_Uart0.json, which names the 4inchAP-profile build of the same source.
-          # That profile isn't built here, so the manifest and its binary come from the repo.
-          if [ $chip = C6 ]; then
-            cp binaries/ESP32-C6/OpenEPaperLink_esp32_C6uart0.bin out/
-            cp binaries/ESP32-C6/firmware_C6_Uart0.json out/
-          fi
-          # The same goes for the ESP Thread Border Router board, which asks for firmware_H2_TBR.json.
-          # Its H2 has 2 MB flash, so that build has its own bootloader and partition table.
-          if [ $chip = H2 ]; then
-            cp binaries/ESP32-H2/OpenEPaperLink_esp32_H2tbr.bin out/
-            cp binaries/ESP32-H2/bootloader_H2tbr.bin out/
-            cp binaries/ESP32-H2/partition-table_H2tbr.bin out/
-            cp binaries/ESP32-H2/firmware_H2_TBR.json out/
+          cp "$build/OpenEPaperLink_esp32_${chip}.bin" "out/OpenEPaperLink_esp32_${suffix}.bin"
+          cp "binaries/ESP32-${chip}/firmware_${variant}.json" out/
+          # The C6 UART0 manifest shares the standard C6 bootloader and partitions.
+          if [ "$variant" != C6_Uart0 ]; then
+            cp "$build/bootloader/bootloader.bin" "out/bootloader_${suffix}.bin"
+            cp "$build/partition_table/partition-table.bin" "out/partition-table_${suffix}.bin"
           fi
 
       - uses: actions/upload-artifact@v7
         with:
-          name: radio-${{ matrix.chip }}
+          name: radio-${{ matrix.variant }}
           path: out/*
 
   ap:
@@ -161,22 +179,13 @@ jobs:
       - name: Generate the release json files
         run: |
           mkdir jsonfiles
-          python3 genfilelist.py ${{ github.ref_name }} $GITHUB_REPOSITORY $GITHUB_SHA
+          python3 genfilelist.py "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
 
-      - name: Add file lists to release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: jsonfiles/*
-          tag: ${{ github.ref }}
-          file_glob: true
-          overwrite: true
-
-      - name: Add binaries to release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: espbinaries/*
-          tag: ${{ github.ref }}
-          file_glob: true
-          overwrite: true
+      - name: Publish test release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease \
+            --title "OpenEPaperLink $GITHUB_REF_NAME" \
+            --notes "Based on OpenEPaperLink 3.04. C6/H2 default to 20 dBm with configurable IEEE 802.15.4 transmit power. Select olanwe/OpenEPaperLink in the AP updater and install the AP and radio updates separately." \
+            espbinaries/* jsonfiles/*
